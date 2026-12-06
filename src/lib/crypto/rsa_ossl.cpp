@@ -255,9 +255,56 @@ init_context(const Key &key, bool secret)
 }
 #endif
 
+/* Checks that the secret fields match the public ones: e is odd and above 1,
+ * n = p * q, e * d = 1 mod lcm(p - 1, q - 1) and u * p = 1 mod q. These are the
+ * checks of EVP_PKEY_pairwise_check() and EVP_PKEY_check() without their
+ * primality tests of p and q: about 128 modular exponentiations of half the key
+ * size, 0.6 s for a 4096-bit key on a phone, paid at each use of a protected
+ * secret key since it is validated again once decrypted. A secret key whose
+ * public fields were altered fails these checks whatever p and q are. */
+static bool
+secret_matches_public(const Key &key)
+{
+    rnp::bn          n(key.n);
+    rnp::bn          e(key.e);
+    rnp::bn          d(key.d);
+    rnp::bn          p(key.p);
+    rnp::bn          q(key.q);
+    rnp::bn          u(key.u);
+    rnp::ossl::BNCtx bnctx(BN_CTX_new());
+    if (!n || !e || !d || !p || !q || !u || !bnctx) {
+        /* LCOV_EXCL_START */
+        RNP_LOG("Out of memory");
+        return false;
+        /* LCOV_EXCL_END */
+    }
+    BN_CTX_start(bnctx.get());
+    auto t = BN_CTX_get(bnctx.get());
+    auto p1 = BN_CTX_get(bnctx.get());
+    auto q1 = BN_CTX_get(bnctx.get());
+    auto g = BN_CTX_get(bnctx.get());
+    auto l = BN_CTX_get(bnctx.get());
+    bool ok = t && p1 && q1 && g && l && BN_is_odd(e.get()) && !BN_is_one(e.get()) &&
+              BN_mul(t, p.get(), q.get(), bnctx.get()) && !BN_cmp(t, n.get()) &&
+              BN_sub(p1, p.get(), BN_value_one()) && BN_sub(q1, q.get(), BN_value_one()) &&
+              BN_gcd(g, p1, q1, bnctx.get()) && BN_mul(t, p1, q1, bnctx.get()) &&
+              BN_div(l, NULL, t, g, bnctx.get()) &&
+              BN_mod_mul(t, d.get(), e.get(), l, bnctx.get()) && BN_is_one(t) &&
+              BN_mod_mul(t, u.get(), p.get(), q.get(), bnctx.get()) && BN_is_one(t);
+    BN_CTX_end(bnctx.get());
+    return ok;
+}
+
 rnp_result_t
 Key::validate(rnp::RNG &rng, bool secret) const noexcept
 {
+    if (secret) {
+        if (!secret_matches_public(*this)) {
+            RNP_LOG("Secret key fields do not match the public key");
+            return RNP_ERROR_GENERIC;
+        }
+        return RNP_SUCCESS;
+    }
 #if defined(CRYPTO_BACKEND_OPENSSL3)
     auto ctx = init_context(*this, secret);
     if (!ctx) {
